@@ -87,7 +87,7 @@ def upload(rows, endpoint):
     writer.writerows(rows)
     data = buffer.getvalue().encode("utf-8")
 
-    object_name =   f"sales_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    object_name = f"sales_{datetime.now():%Y%m%d_%H%M%S}.csv"
     client.put_object(
         bucket, object_name, io.BytesIO(data), len(data), content_type="text/csv"
     )

@@ -53,6 +53,7 @@ VALUES (:file_name, :row_count)
 ON CONFLICT (file_name) DO NOTHING
 """
 
+
 def get_minio():
     return Minio(
         os.environ["MINIO_ENDPOINT"],
@@ -79,6 +80,7 @@ def init_tables(engine):
         conn.execute(text(CREATE_PROCESSED_FILES))
         conn.execute(text(CREATE_SALES))
 
+
 def clean_sales(df, source_file):
     df = df.drop_duplicates(subset="order_id").copy()
 
@@ -98,6 +100,7 @@ def clean_sales(df, source_file):
     df["total_amount"] = (df["quantity"] * df["unit_price"]).round(2)
     df["source_file"] = source_file
     return df
+
 
 @dag(
     dag_id="sales_pipeline",

@@ -69,6 +69,7 @@ def main():
     check_minio_ingestion()
     print("\nAll checks passed")
 
+
 def airflow_request(method, path, **kwargs):
     return requests.request(
         method,
@@ -137,6 +138,7 @@ def check_postgres_load(object_name):
     if sales_rows == 0 or sales_rows != recorded_rows:
         fail(f"expected {recorded_rows} rows in sales, found {sales_rows}")
     print(f"OK: {sales_rows} rows from {object_name} are in sales")
+
 
 def metabase_login():
     def healthy():
@@ -229,6 +231,7 @@ def check_metabase_api():
     if metabase_count == 0 or metabase_count != postgres_count:
         fail(f"Metabase sees {metabase_count} rows, PostgreSQL has {postgres_count}")
     print(f"OK: Metabase and PostgreSQL both report {metabase_count} rows")
+
 
 def main():
     object_name = check_minio_ingestion()
