@@ -1,31 +1,54 @@
 # Mini Data Platform (Dockerized)
 
-An end-to-end data platform that runs entirely in Docker Compose: raw files are collected in object storage, cleaned and transformed by an orchestrated pipeline, stored in a relational database, and visualized in a BI dashboard. A GitHub Actions workflow lints, builds, deploys and validates the whole data flow on every push.
+[![CI/CD](https://github.com/Dushimimanaprince/CI-CD-Workflow-Automation/actions/workflows/main.yml/badge.svg)](https://github.com/Dushimimanaprince/CI-CD-Workflow-Automation/actions/workflows/main.yml)
+
+An end-to-end data platform that runs entirely in Docker Compose. Raw files are collected in object storage, cleaned and loaded by an orchestrated pipeline, stored in a relational database, and visualized in a BI dashboard. A GitHub Actions workflow lints, builds, deploys and validates the whole data flow on every push.
+
+## Contents
+
+- [Architecture](#architecture)
+- [Getting started](#getting-started)
+- [The pipeline](#the-pipeline)
+- [Dashboard](#dashboard)
+- [CI/CD and integration tests](#cicd-and-integration-tests)
+- [Configuration](#configuration)
+- [Repository structure](#repository-structure)
+- [Design decisions](#design-decisions)
+- [Troubleshooting](#troubleshooting)
 
 ## Architecture
 
 ```text
-Data generator ──> MinIO ──> Airflow DAG ──> PostgreSQL ──> Metabase
- (synthetic CSV)  (raw files)  (clean + load)  (warehouse)   (dashboards)
+ Data generator ──> MinIO ──> Airflow DAG ──> PostgreSQL ──> Metabase
+ (synthetic CSV)   (raw files) (detect, clean, (warehouse)   (dashboards)
+                                 load)
 ```
 
 | Service | Technology | Purpose | URL |
 | :--- | :--- | :--- | :--- |
-| Storage | MinIO | S3-compatible storage for raw CSV files | API `localhost:9000`, console `localhost:9001` |
-| Processing | Apache Airflow | Orchestrates the cleaning and loading pipeline | `localhost:8080` |
-| Database | PostgreSQL | `warehouse` (sales data), plus `airflow` and `metabase` metadata databases | `localhost:5432` |
+| Storage | MinIO | S3-compatible object storage for raw CSV files | API `localhost:9000`, console `localhost:9001` |
+| Processing | Apache Airflow | Orchestrates the detect, clean and load pipeline | `localhost:8080` |
+| Database | PostgreSQL | `warehouse` (clean sales data) plus the `airflow` and `metabase` metadata databases | `localhost:5432` |
 | Dashboards | Metabase | Charts and KPIs on top of the warehouse | `localhost:3000` |
 
-All services share one Docker bridge network (`platform`) and use named volumes, so data survives restarts.
+All services share one bridge network (`platform`) and use named volumes, so data survives restarts. Inside the network, services reach each other by service name (`postgres`, `minio`, ...).
+
+**Three databases in one Postgres instance:**
+
+| Database | Holds |
+| :--- | :--- |
+| `warehouse` | The business data: the `sales` and `processed_files` tables |
+| `airflow` | Airflow's own metadata (DAG runs, task states, users) |
+| `metabase` | Metabase's own data (dashboards, saved questions, users) |
 
 ## Getting started
 
 ### Prerequisites
 
 - Docker with Docker Compose
-- Python 3.12 (optional, only to run the data generator without Docker)
+- Python 3.12 (optional, only to run the generator without Docker)
 
-### 1. Configure and start the platform
+### 1. Configure and start
 
 ```bash
 cp .env.example .env
@@ -33,15 +56,15 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Edit `.env` first if you want your own passwords. All values are placeholders that work as they are. Avoid `$`, `#`, spaces and quotes in values.
+All values in `.env.example` work as they are. Change the passwords in `.env` if you like, but avoid `$`, `#`, spaces and quotes in values.
 
 ### 2. Generate data
 
-The generator creates a CSV of synthetic sales orders (with a few duplicates, missing values and invalid rows on purpose) and uploads it to the `raw-sales` bucket in MinIO.
+The generator creates a CSV of synthetic sales orders and uploads it to the `raw-sales` bucket in MinIO. Each run uploads a new file.
 
 ```bash
 pip install -r data_generator/requirements.txt
-python data_generator/generate.py
+python data_generator/generate.py            # --rows N to change the size (default 200)
 ```
 
 Without a local Python install, run it in a container on the platform network:
@@ -52,15 +75,27 @@ docker run --rm --network mini-data-platform_platform --env-file .env \
   sh -c "pip install -q -r requirements.txt && python generate.py --endpoint minio:9000"
 ```
 
-Each run uploads a new file. Use `--rows N` to change the number of rows (default 200).
+On Windows PowerShell, use `${PWD}` instead of `$PWD`.
 
 ### 3. Run the pipeline
 
-Log in to Airflow at `http://localhost:8080` with `AIRFLOW_ADMIN_USER` and `AIRFLOW_ADMIN_PASSWORD` from `.env`, and unpause the `sales_pipeline` DAG (or run `docker compose exec airflow airflow dags unpause sales_pipeline`). It runs every 5 minutes and can also be triggered manually.
+Open Airflow at `http://localhost:8080` and log in with `AIRFLOW_ADMIN_USER` / `AIRFLOW_ADMIN_PASSWORD`. Unpause the `sales_pipeline` DAG in the UI, or:
+
+```bash
+docker compose exec airflow airflow dags unpause sales_pipeline
+```
+
+It runs every 5 minutes and can be triggered manually. Check the result:
+
+```bash
+docker compose exec postgres psql -U platform -d warehouse -c "SELECT count(*) FROM sales;"
+```
+
+(Replace `platform` with your `POSTGRES_USER` if you changed it.)
 
 ### 4. Open the dashboard
 
-Open `http://localhost:3000`, create an admin account, and add a PostgreSQL database with:
+Open `http://localhost:3000`, create an admin account, and add a PostgreSQL database:
 
 | Field | Value |
 | :--- | :--- |
@@ -75,31 +110,77 @@ The host is `postgres`, not `localhost`, because Metabase connects from inside t
 
 The `sales_pipeline` DAG (`dags/sales_pipeline.py`) has three tasks:
 
-1. **detect_new_files**: lists the CSV files in the MinIO bucket and compares them with the `processed_files` table. If nothing is new, the run is skipped.
-2. **clean_and_transform**: removes duplicate orders, standardizes text, fills missing names and countries with `Unknown`, drops invalid rows (quantity of 0 or less), parses dates and adds `total_amount = quantity * unit_price`.
-3. **load_to_postgres**: inserts the cleaned rows into `sales` and records the file in `processed_files`, in a single transaction. Inserts use `ON CONFLICT DO NOTHING`, so reprocessing a file never creates duplicates.
+1. **detect_new_files**: lists the CSV files in the bucket and compares them with the `processed_files` table. If nothing is new, the run is skipped.
+2. **clean_and_transform**: cleans each new file with pandas and writes the result to a temporary folder.
+3. **load_to_postgres**: inserts the cleaned rows into `sales` and records the file in `processed_files`, in a single transaction.
+
+### Data cleaning rules
+
+The generator injects realistic problems on purpose. The DAG fixes each one:
+
+| Problem in the raw file | What the DAG does |
+| :--- | :--- |
+| Duplicate orders | Keeps one row per `order_id` |
+| Mixed case and extra spaces (`"  RWANDA "`, `laptop`) | Trims and title-cases text columns |
+| Missing customer name, country, product or category | Replaces with `Unknown` |
+| Invalid quantities (0 or negative) | Drops the row |
+| Unparseable numbers or dates | Drops the row |
+| No order total | Adds `total_amount = quantity * unit_price` |
+
+### Data model
+
+`sales` (one row per order):
+
+| Column | Type |
+| :--- | :--- |
+| `order_id` (primary key) | TEXT |
+| `order_date` | DATE |
+| `customer_id`, `customer_name`, `country` | TEXT |
+| `product`, `category` | TEXT |
+| `quantity` | INT |
+| `unit_price` | NUMERIC(10, 2) |
+| `total_amount` | NUMERIC(12, 2) |
+| `source_file` | TEXT |
+
+`processed_files` records `file_name` (primary key), `row_count` and `processed_at`.
 
 ## Dashboard
 
 ![Sales Overview dashboard](screenshots/metabase-dashboard.png)
 
-The **Sales Overview** dashboard shows total revenue, total orders, average order value, revenue per day, top products, revenue by country and revenue by category.
+The **Sales Overview** dashboard contains seven charts built on the `sales` table:
 
-## CI/CD
+| Chart | Type |
+| :--- | :--- |
+| Total Revenue | Number |
+| Total Orders | Number |
+| Average Order Value | Number |
+| Revenue per Day | Line |
+| Top Products by Revenue | Bar |
+| Revenue by Country | Bar |
+| Revenue by Category | Pie |
+
+Metabase stores only the chart definitions. Every time the dashboard is opened it queries `warehouse` live, so new data shows up after a refresh.
+
+## CI/CD and integration tests
 
 `.github/workflows/main.yml` has two jobs:
 
-- **ci** (every push and pull request): lints the Airflow Dockerfile (hadolint) and the Python code (flake8), validates the compose file, builds the Airflow image and pulls the other service images.
-- **deploy-and-test** (pushes to `main`, runs in the `test` environment): starts the full stack with Docker Compose, then runs `tests/integration_test.py`.
+| Job | Runs on | What it does |
+| :--- | :--- | :--- |
+| `ci` | every push and pull request | Lints the Airflow Dockerfile (hadolint) and the Python code (flake8), validates the compose file, builds the Airflow image and pulls the other service images |
+| `deploy-and-test` | pushes to `main` (environment `test`) | Starts the whole stack with Docker Compose, then runs the integration test |
 
-The integration test validates the whole data flow:
+![GitHub Actions run](screenshots/github-actions-run.png)
 
-1. **MinIO:** generates and uploads a CSV.
-2. **Airflow:** triggers the DAG and waits for a successful run.
-3. **PostgreSQL:** checks that the file is recorded and its rows are in `sales`.
-4. **Metabase API:** runs a query through Metabase and checks that it returns the same row count as PostgreSQL.
+`tests/integration_test.py` validates the whole data flow:
 
-To run the test locally against a running stack:
+1. **MinIO:** generates a CSV, uploads it and checks that it is in the bucket.
+2. **Airflow:** triggers the DAG through the REST API and waits for a successful run.
+3. **PostgreSQL:** checks that the file is recorded in `processed_files` and that its rows are in `sales`.
+4. **Metabase API:** runs a query through Metabase and checks that it returns the same row count as PostgreSQL. On a fresh instance the test creates the admin account itself.
+
+Run it locally against a running stack:
 
 ```bash
 docker run --rm --network mini-data-platform_platform --env-file .env \
@@ -109,7 +190,30 @@ docker run --rm --network mini-data-platform_platform --env-file .env \
   sh -c "pip install -q -r data_generator/requirements.txt requests psycopg2-binary && python tests/integration_test.py"
 ```
 
-`METABASE_ADMIN_EMAIL` and `METABASE_ADMIN_PASSWORD` in `.env` must match your Metabase admin account locally. In CI, the test creates that account itself.
+Locally, `METABASE_ADMIN_EMAIL` and `METABASE_ADMIN_PASSWORD` in `.env` must match your Metabase admin account.
+
+Run the same lint checks as CI:
+
+```bash
+docker run --rm -v "$PWD:/app" -w /app python:3.12-slim \
+  sh -c "pip install -q flake8 && flake8 --max-line-length=100 dags data_generator tests"
+```
+
+## Configuration
+
+Everything is configured through `.env` (copy it from `.env.example`):
+
+| Variable | Used for |
+| :--- | :--- |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD` | Postgres login, shared by Airflow and Metabase |
+| `WAREHOUSE_DB` | Name of the warehouse database |
+| `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | MinIO login (password needs 8+ characters) |
+| `MINIO_BUCKET` | Bucket that receives the raw CSV files |
+| `AIRFLOW_ADMIN_USER`, `AIRFLOW_ADMIN_PASSWORD` | Airflow web login and REST API |
+| `AIRFLOW_SECRET_KEY` | Airflow webserver secret (keep it stable) |
+| `METABASE_ADMIN_EMAIL`, `METABASE_ADMIN_PASSWORD` | Metabase admin used by the integration test |
+
+`.env` is git-ignored and never committed.
 
 ## Repository structure
 
@@ -125,8 +229,26 @@ docker run --rm --network mini-data-platform_platform --env-file .env \
 └── README.md            # Setup instructions and documentation
 ```
 
-## Notes
+## Design decisions
 
-- **MinIO image:** MinIO removed its official images from Docker Hub and Quay in 2026, so `minio/minio` no longer pulls. This project uses a pinned, third-party mirror of the last community release (`dappros/minio`). It is fine for a local lab but should be replaced before any real deployment.
-- **Pinned versions:** Airflow (`2.10.5`) and Metabase (`v0.64.1`) are pinned for reproducible builds.
-- **Reset everything:** `docker compose down -v` stops the stack and deletes all volumes, including the databases.
+- **Idempotent loading.** `order_id` is the primary key and inserts use `ON CONFLICT DO NOTHING`, so reprocessing a file never creates duplicates. The rows and the `processed_files` entry are written in one transaction, so a failed load leaves no half-loaded file.
+- **One run at a time.** The DAG uses `max_active_runs=1`. Without it, a scheduled run and a manual run could create the tables or process the same file at the same instant, which caused a real race condition in CI.
+- **Healthchecks before dependants.** Airflow and Metabase wait for Postgres (and MinIO) to be healthy, not just started.
+- **Deploy and test in one job.** The runner and its containers disappear when a job ends, so the data flow test must run in the same job that starts the stack.
+- **Pinned versions.** Airflow, Metabase and MinIO are pinned in the Dockerfile and `docker-compose.yml` for reproducible builds.
+- **Cleaned data is handed between tasks as files** in the container's `/tmp`. That works because Airflow runs with `LocalExecutor` (one container). With several workers, a shared volume or MinIO would be needed.
+
+## Troubleshooting
+
+| Problem | Fix |
+| :--- | :--- |
+| `failed to connect to the docker API` | The Docker engine is not running. Start it (`docker desktop start`) and retry. |
+| `pull access denied for minio/minio` | MinIO removed its official images from Docker Hub and Quay in 2026. This project uses a pinned third-party mirror (`dappros/minio`), fine for a lab but not for production. |
+| `airflow` / `metabase` databases missing | The Postgres init script runs only on an empty volume. Reset with `docker compose down -v` and start again. |
+| Changed a password in `.env` but nothing changed | Postgres and MinIO create their users on the first start only. Reset the volumes with `docker compose down -v`. |
+| DAG does not appear in Airflow | Run `docker compose exec airflow airflow dags reserialize`, or check for errors with `docker compose logs airflow`. |
+| Airflow REST API returns 401 | Recreate the container so it picks up the auth setting: `docker compose up -d airflow`. |
+| Metabase cannot connect to the database | Use host `postgres`, not `localhost`. |
+| Metabase login fails in the integration test | `METABASE_ADMIN_EMAIL` / `METABASE_ADMIN_PASSWORD` in `.env` must match your Metabase account. No quotes around the values. |
+
+To stop everything and delete all data: `docker compose down -v`.
