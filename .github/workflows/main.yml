@@ -1,0 +1,62 @@
+name: CI/CD
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  deploy-and-test:
+    needs: ci
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to the test environment
+        run: |
+          cp .env.example .env
+          docker compose up -d --build --wait
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: pip install -r data_generator/requirements.txt requests psycopg2-binary
+
+      - name: Validate the data flow
+        run: python tests/integration_test.py
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose logs --tail=100
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint Airflow Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: config/airflow/Dockerfile
+          failure-threshold: warning
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lint Python
+        run: |
+          pip install flake8
+          flake8 --max-line-length=100 dags data_generator tests
+
+      - name: Validate compose file
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+
+      - name: Build and pull images
+        run: |
+          docker compose build
+          docker compose pull postgres minio metabase
