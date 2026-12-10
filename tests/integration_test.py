@@ -65,11 +65,6 @@ def check_minio_ingestion():
     return object_name
 
 
-def main():
-    check_minio_ingestion()
-    print("\nAll checks passed")
-
-
 def airflow_request(method, path, **kwargs):
     return requests.request(
         method,
