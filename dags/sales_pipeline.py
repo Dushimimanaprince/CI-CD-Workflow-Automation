@@ -1,6 +1,6 @@
 import io
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 from airflow.decorators import dag, task
@@ -107,7 +107,8 @@ def clean_sales(df, source_file):
     schedule="*/5 * * * *",
     start_date=datetime(2026, 12, 1),
     catchup=False,
-    default_args={"retries": 1},
+    max_active_runs=1,
+    default_args={"retries": 1, "retry_delay": timedelta(seconds=30)},
     tags=["sales"],
 )
 def sales_pipeline():
