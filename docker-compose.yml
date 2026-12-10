@@ -78,7 +78,7 @@ services:
       - platform
 
   metabase:
-    image: metabase/metabase:v0.50.26
+    image: metabase/metabase:v0.64.1
     depends_on:
       postgres:
         condition: service_healthy
