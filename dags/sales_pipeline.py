@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 from datetime import datetime, timedelta
 
@@ -11,6 +12,7 @@ from airflow.exceptions import AirflowSkipException
 
 BUCKET = os.environ["MINIO_BUCKET"]
 CLEAN_DIR = "/tmp/cleaned"
+log = logging.getLogger("airflow.task")
 
 CREATE_PROCESSED_FILES = """
 CREATE TABLE IF NOT EXISTS processed_files (
@@ -87,15 +89,17 @@ def clean_sales(df, source_file):
     for col in ["customer_name", "country", "product", "category"]:
         df[col] = df[col].fillna("").astype(str).str.strip().str.title()
         df[col] = df[col].replace("", "Unknown")
-    df["customer_id"] = df["customer_id"].astype(str).str.strip().str.upper()
 
     df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce")
     df["unit_price"] = pd.to_numeric(df["unit_price"], errors="coerce")
     df["order_date"] = pd.to_datetime(df["order_date"], errors="coerce").dt.date
 
-    df = df.dropna(subset=["order_id", "order_date", "quantity", "unit_price"])
-    df = df[df["quantity"] > 0].copy()
+    df = df.dropna(
+        subset=["order_id", "customer_id", "order_date", "quantity", "unit_price"]
+    )
+    df = df[(df["quantity"] > 0) & (df["unit_price"] > 0)].copy()
 
+    df["customer_id"] = df["customer_id"].astype(str).str.strip().str.upper()
     df["quantity"] = df["quantity"].astype(int)
     df["total_amount"] = (df["quantity"] * df["unit_price"]).round(2)
     df["source_file"] = source_file
@@ -139,14 +143,18 @@ def sales_pipeline():
         os.makedirs(CLEAN_DIR, exist_ok=True)
         cleaned = []
         for name in file_names:
-            response = client.get_object(BUCKET, name)
             try:
-                raw = pd.read_csv(io.BytesIO(response.read()))
-            finally:
-                response.close()
-                response.release_conn()
+                response = client.get_object(BUCKET, name)
+                try:
+                    raw = pd.read_csv(io.BytesIO(response.read()))
+                finally:
+                    response.close()
+                    response.release_conn()
+                df = clean_sales(raw, name)
+            except Exception as error:
+                log.error("Skipping %s: %s", name, error)
+                continue
 
-            df = clean_sales(raw, name)
             path = os.path.join(CLEAN_DIR, name)
             df.to_csv(path, index=False)
             cleaned.append(
@@ -165,8 +173,10 @@ def sales_pipeline():
         loaded = []
         for item in cleaned:
             df = pd.read_csv(item["path"])
+            records = df.to_dict("records")
             with engine.begin() as conn:
-                conn.execute(text(INSERT_SALES), df.to_dict("records"))
+                if records:
+                    conn.execute(text(INSERT_SALES), records)
                 conn.execute(
                     text(INSERT_PROCESSED),
                     {"file_name": item["file_name"], "row_count": len(df)},
