@@ -33,6 +33,8 @@ An end-to-end data platform that runs entirely in Docker Compose. Raw files are 
 
 All services share one bridge network (`platform`) and use named volumes, so data survives restarts. Inside the network, services reach each other by service name (`postgres`, `minio`, ...).
 
+Only the Airflow image is built from this repo (`config/airflow/Dockerfile`, which adds the MinIO Python client). Postgres, MinIO and Metabase run stock images that are pulled.
+
 **Three databases in one Postgres instance:**
 
 | Database | Holds |
@@ -79,13 +81,13 @@ On Windows PowerShell, use `${PWD}` instead of `$PWD`.
 
 ### 3. Run the pipeline
 
-Open Airflow at `http://localhost:8080` and log in with `AIRFLOW_ADMIN_USER` / `AIRFLOW_ADMIN_PASSWORD`. Unpause the `sales_pipeline` DAG in the UI, or:
+Open Airflow at `http://localhost:8080` and log in with `AIRFLOW_ADMIN_USER` / `AIRFLOW_ADMIN_PASSWORD`. The `sales_pipeline` DAG is created unpaused, so it runs every 5 minutes on its own, and you can also trigger it manually in the UI. If it shows as paused (for example on a database created before this setting), unpause it:
 
 ```bash
 docker compose exec airflow airflow dags unpause sales_pipeline
 ```
 
-It runs every 5 minutes and can be triggered manually. Check the result:
+Check the result:
 
 ```bash
 docker compose exec postgres psql -U platform -d warehouse -c "SELECT count(*) FROM sales;"
@@ -106,6 +108,8 @@ Open `http://localhost:3000`, create an admin account, and add a PostgreSQL data
 
 The host is `postgres`, not `localhost`, because Metabase connects from inside the Docker network.
 
+Then build the dashboard described in [Dashboard](#dashboard). It is not created automatically.
+
 ## The pipeline
 
 The `sales_pipeline` DAG (`dags/sales_pipeline.py`) has three tasks:
@@ -123,9 +127,11 @@ The generator injects realistic problems on purpose. The DAG fixes each one:
 | Duplicate orders | Keeps one row per `order_id` |
 | Mixed case and extra spaces (`"  RWANDA "`, `laptop`) | Trims and title-cases text columns |
 | Missing customer name, country, product or category | Replaces with `Unknown` |
-| Invalid quantities (0 or negative) | Drops the row |
-| Unparseable numbers or dates | Drops the row |
+| Quantity or unit price that is 0 or negative | Drops the row |
+| Missing `order_id`, `customer_id`, date, quantity or price, or unparseable numbers and dates | Drops the row |
 | No order total | Adds `total_amount = quantity * unit_price` |
+
+Whole files are handled too. A file where every row is invalid is recorded in `processed_files` with `row_count` 0, so it is not reprocessed. A file that cannot be read or is missing required columns is logged as `Skipping <file>` in the task log and skipped; the other files in the same run are still loaded. A skipped file is not recorded, so it is retried on every run.
 
 ### Data model
 
@@ -148,17 +154,17 @@ The generator injects realistic problems on purpose. The DAG fixes each one:
 
 ![Sales Overview dashboard](screenshots/metabase-dashboard.png)
 
-The **Sales Overview** dashboard contains seven charts built on the `sales` table:
+The **Sales Overview** dashboard has three KPI cards and four charts, all built on the `sales` table. It is not created automatically: after the first pipeline run, create each question in Metabase (**New → Question**, database `warehouse`, table `Sales`), save it, and add it to a new dashboard.
 
-| Chart | Type |
-| :--- | :--- |
-| Total Revenue | Number |
-| Total Orders | Number |
-| Average Order Value | Number |
-| Revenue per Day | Line |
-| Top Products by Revenue | Bar |
-| Revenue by Country | Bar |
-| Revenue by Category | Pie |
+| Card | Type | Question |
+| :--- | :--- | :--- |
+| Total Revenue | Number | Sum of `total_amount` |
+| Total Orders | Number | Count of rows |
+| Average Order Value | Number | Average of `total_amount` |
+| Revenue per Day | Area | Sum of `total_amount` by `order_date` (day) |
+| Revenue by Category | Donut | Sum of `total_amount` by `category` |
+| Revenue by Product | Bar (horizontal) | Sum of `total_amount` by `product` |
+| Revenue by Country | Bar | Sum of `total_amount` by `country` |
 
 Metabase stores only the chart definitions. Every time the dashboard is opened it queries `warehouse` live, so new data shows up after a refresh.
 
@@ -170,6 +176,8 @@ Metabase stores only the chart definitions. Every time the dashboard is opened i
 | :--- | :--- | :--- |
 | `ci` | every push and pull request | Lints the Airflow Dockerfile (hadolint) and the Python code (flake8), validates the compose file, builds the Airflow image and pulls the other service images |
 | `deploy-and-test` | pushes to `main` (environment `test`) | Starts the whole stack with Docker Compose, then runs the integration test |
+
+The `test` environment is a GitHub Actions environment. The stack is deployed on the job's runner, a fresh virtual machine that is destroyed when the job ends, so every run is a clean deployment of the whole platform.
 
 ![GitHub Actions run](screenshots/github-actions-run.png)
 
@@ -237,6 +245,8 @@ Everything is configured through `.env` (copy it from `.env.example`):
 - **Deploy and test in one job.** The runner and its containers disappear when a job ends, so the data flow test must run in the same job that starts the stack.
 - **Pinned versions.** Airflow, Metabase and MinIO are pinned in the Dockerfile and `docker-compose.yml` for reproducible builds.
 - **Cleaned data is handed between tasks as files** in the container's `/tmp`. That works because Airflow runs with `LocalExecutor` (one container). With several workers, a shared volume or MinIO would be needed.
+- **Retries and bad files.** Tasks retry once after 30 seconds (`retries=1`, `retry_delay`). A file that cannot be cleaned is logged and skipped instead of failing the whole run.
+- **Fail fast on startup.** The Airflow container stops if the database migration fails, instead of running on a broken metadata database. The only ignored error is "admin already exists" on restarts.
 
 ## Troubleshooting
 
