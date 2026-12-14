@@ -88,7 +88,7 @@ def query_one(sql, params=()):
             cur.execute(sql, params)
             return cur.fetchone()
     finally:
-        conn.clos()
+        conn.close()
 
 
 def check_airflow_run():
